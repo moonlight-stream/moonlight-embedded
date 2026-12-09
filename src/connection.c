@@ -20,7 +20,6 @@
 #include "connection.h"
 
 #include <stdio.h>
-#include <stdarg.h>
 #include <signal.h>
 
 #ifdef HAVE_SDL
@@ -66,13 +65,6 @@ static void connection_terminated(int errorCode) {
     pthread_kill(main_thread_id, SIGTERM);
 }
 
-static void connection_log_message(const char* format, ...) {
-  va_list arglist;
-  va_start(arglist, format);
-  vprintf(format, arglist);
-  va_end(arglist);
-}
-
 static void rumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor) {
   if (rumble_handler)
     rumble_handler(controllerNumber, lowFreqMotor, highFreqMotor);
@@ -110,7 +102,6 @@ CONNECTION_LISTENER_CALLBACKS connection_callbacks = {
   .stageFailed = NULL,
   .connectionStarted = NULL,
   .connectionTerminated = connection_terminated,
-  .logMessage = connection_log_message,
   .rumble = rumble,
   .connectionStatusUpdate = connection_status_update,
   .setHdrMode = NULL,

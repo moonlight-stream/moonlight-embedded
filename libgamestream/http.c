@@ -20,13 +20,86 @@
 #include "http.h"
 #include "errors.h"
 
+#include <limits.h>
 #include <stdbool.h>
+#include <stdio.h>
 #include <string.h>
 #include <curl/curl.h>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#include <openssl/x509.h>
 
 static CURL *curl;
 
 static bool debug;
+
+static int compute_pinned_pubkey(const char* certPem, char* out, size_t outSize)
+{
+  BIO* bio = NULL;
+  X509* x509 = NULL;
+  unsigned char* spki = NULL;
+  unsigned char* p = NULL;
+  int spkiLen = 0;
+  unsigned char digest[32];
+  unsigned int digestLen = 0;
+  int ret = GS_FAILED;
+
+  if (certPem == NULL || out == NULL || outSize < 53) {
+    gs_error = "Invalid pinned certificate buffer";
+    return GS_FAILED;
+  }
+
+  bio = BIO_new_mem_buf(certPem, -1);
+  if (bio == NULL) {
+    gs_error = "Out of memory";
+    return GS_OUT_OF_MEMORY;
+  }
+
+  x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+  if (x509 == NULL || X509_get_X509_PUBKEY(x509) == NULL) {
+    gs_error = "Failed to parse server certificate";
+    goto cleanup;
+  }
+
+  spkiLen = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(x509), NULL);
+  if (spkiLen <= 0) {
+    gs_error = "Failed to encode server public key";
+    goto cleanup;
+  }
+
+  spki = malloc((size_t)spkiLen);
+  if (spki == NULL) {
+    gs_error = "Out of memory";
+    ret = GS_OUT_OF_MEMORY;
+    goto cleanup;
+  }
+
+  p = spki;
+  if (i2d_X509_PUBKEY(X509_get_X509_PUBKEY(x509), &p) != spkiLen) {
+    gs_error = "Failed to encode server public key";
+    goto cleanup;
+  }
+
+  if (EVP_Digest(spki, (size_t)spkiLen, digest, &digestLen, EVP_sha256(), NULL) != 1 || digestLen != 32) {
+    gs_error = "Failed to hash server public key";
+    goto cleanup;
+  }
+
+  memcpy(out, "sha256//", 8);
+  if (EVP_EncodeBlock((unsigned char*)(out + 8), digest, (int)digestLen) != 44) {
+    gs_error = "Failed to encode server public key hash";
+    goto cleanup;
+  }
+
+  ret = GS_OK;
+
+cleanup:
+  free(spki);
+  X509_free(x509);
+  BIO_free(bio);
+  return ret;
+}
 
 static size_t _write_curl(void *contents, size_t size, size_t nmemb, void *userp)
 {
@@ -70,12 +143,93 @@ int http_init(const char* keyDirectory, int logLevel) {
   return GS_OK;
 }
 
-int http_request(char* url, PHTTP_DATA data) {
+int http_request_ex(const char* url,
+                    const uint8_t* postBody,
+                    size_t postBodyLength,
+                    const char* contentType,
+                    uint32_t timeoutMs,
+                    const char* pinnedCertPem,
+                    PHTTP_DATA data) {
+  int ret = GS_OK;
+  struct curl_slist* headers = NULL;
+  char pinnedPubKey[64];
+
+  if (curl == NULL || url == NULL || data == NULL) {
+    gs_error = "Invalid HTTP request";
+    return GS_FAILED;
+  }
+
+  if (pinnedCertPem != NULL) {
+    ret = compute_pinned_pubkey(pinnedCertPem, pinnedPubKey, sizeof(pinnedPubKey));
+    if (ret != GS_OK) {
+      return ret;
+    }
+
+    CURLcode pinRes = curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, pinnedPubKey);
+    if (pinRes != CURLE_OK) {
+      gs_error = curl_easy_strerror(pinRes);
+      return GS_FAILED;
+    }
+
+    curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 1L);
+    curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
+  }
+
+  long curlTimeoutMs = LONG_MAX;
+#if LONG_MAX >= UINT32_MAX
+  curlTimeoutMs = (long)timeoutMs;
+#else
+  if (timeoutMs <= (uint32_t)LONG_MAX)
+    curlTimeoutMs = (long)timeoutMs;
+#endif
+
   curl_easy_setopt(curl, CURLOPT_WRITEDATA, data);
   curl_easy_setopt(curl, CURLOPT_URL, url);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, curlTimeoutMs);
 #ifdef __FreeBSD__
-  curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1);
+  curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 1L);
 #endif
+
+  if (postBody != NULL) {
+    curl_easy_setopt(curl, CURLOPT_POST, 1L);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, postBody);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)postBodyLength);
+
+    if (contentType != NULL && contentType[0] != '\0') {
+      size_t headerLen = strlen("Content-Type: ") + strlen(contentType) + 1;
+      char* contentTypeHeader = malloc(headerLen);
+      if (contentTypeHeader == NULL) {
+        gs_error = "Out of memory";
+        ret = GS_OUT_OF_MEMORY;
+        goto cleanup;
+      }
+
+      snprintf(contentTypeHeader, headerLen, "Content-Type: %s", contentType);
+      struct curl_slist* nextHeaders = curl_slist_append(headers, contentTypeHeader);
+      free(contentTypeHeader);
+      if (nextHeaders == NULL) {
+        gs_error = "Out of memory";
+        ret = GS_OUT_OF_MEMORY;
+        goto cleanup;
+      }
+      headers = nextHeaders;
+    }
+
+    struct curl_slist* nextHeaders = curl_slist_append(headers, "Expect:");
+    if (nextHeaders == NULL) {
+      gs_error = "Out of memory";
+      ret = GS_OUT_OF_MEMORY;
+      goto cleanup;
+    }
+    headers = nextHeaders;
+
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
+  } else {
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
+    curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)-1);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+    curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+  }
 
   if (debug)
     printf("Request %s\n", url);
@@ -83,24 +237,50 @@ int http_request(char* url, PHTTP_DATA data) {
   if (data->size > 0) {
     free(data->memory);
     data->memory = malloc(1);
-    if(data->memory == NULL)
-      return GS_OUT_OF_MEMORY;
+    if (data->memory == NULL) {
+      gs_error = "Out of memory";
+      ret = GS_OUT_OF_MEMORY;
+      goto cleanup;
+    }
 
+    data->memory[0] = 0;
     data->size = 0;
   }
+
   CURLcode res = curl_easy_perform(curl);
 
-  if(res != CURLE_OK) {
+  if (res != CURLE_OK) {
     gs_error = curl_easy_strerror(res);
-    return GS_FAILED;
+    ret = GS_FAILED;
+    goto cleanup;
   } else if (data->memory == NULL) {
-    return GS_OUT_OF_MEMORY;
+    gs_error = "Out of memory";
+    ret = GS_OUT_OF_MEMORY;
+    goto cleanup;
   }
 
   if (debug)
     printf("Response:\n%s\n\n", data->memory);
 
-  return GS_OK;
+cleanup:
+  curl_easy_setopt(curl, CURLOPT_HTTPHEADER, NULL);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDS, NULL);
+  curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE_LARGE, (curl_off_t)-1);
+  curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+  curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, 0L);
+  curl_easy_setopt(curl, CURLOPT_PINNEDPUBLICKEY, NULL);
+  curl_easy_setopt(curl, CURLOPT_FRESH_CONNECT, 0L);
+#ifndef __FreeBSD__
+  curl_easy_setopt(curl, CURLOPT_FORBID_REUSE, 0L);
+#endif
+  if (headers != NULL)
+    curl_slist_free_all(headers);
+
+  return ret;
+}
+
+int http_request(char* url, PHTTP_DATA data) {
+  return http_request_ex(url, NULL, 0, NULL, 0, NULL, data);
 }
 
 void http_cleanup() {
@@ -117,6 +297,7 @@ PHTTP_DATA http_create_data() {
     free(data);
     return NULL;
   }
+  data->memory[0] = 0;
   data->size = 0;
 
   return data;

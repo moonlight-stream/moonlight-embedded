@@ -19,6 +19,7 @@
 
 #pragma once
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #define CERTIFICATE_FILE_NAME "client.pem"
@@ -32,4 +33,11 @@ typedef struct _HTTP_DATA {
 int http_init(const char* keyDirectory, int logLevel);
 PHTTP_DATA http_create_data();
 int http_request(char* url, PHTTP_DATA data);
+int http_request_ex(const char* url,
+                    const uint8_t* postBody,
+                    size_t postBodyLength,
+                    const char* contentType,
+                    uint32_t timeoutMs,
+                    const char* pinnedCertPem,
+                    PHTTP_DATA data);
 void http_free_data(PHTTP_DATA data);

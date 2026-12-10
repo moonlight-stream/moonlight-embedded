@@ -27,18 +27,15 @@
 #include <Limelight.h>
 
 #include <sys/stat.h>
+#include <errno.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <arpa/inet.h>
 #include <uuid/uuid.h>
-#include <openssl/sha.h>
-#include <openssl/aes.h>
 #include <openssl/rand.h>
-#include <openssl/evp.h>
-#include <openssl/x509.h>
-#include <openssl/pem.h>
-#include <openssl/err.h>
 
 #define UNIQUE_FILE_NAME "uniqueid.dat"
 #define P12_FILE_NAME "client.p12"
@@ -47,14 +44,12 @@
 #define UNIQUEID_CHARS (UNIQUEID_BYTES*2)
 
 static char unique_id[UNIQUEID_CHARS+1];
-static X509 *cert;
-static char cert_hex[8192];
-static EVP_PKEY *privateKey;
+static char *cert_pem;
+static char *key_pem;
 
 const char* gs_error;
 
-#define LEN_AS_HEX_STR(x) ((x) * 2 + 1)
-#define SIZEOF_AS_HEX_STR(x) LEN_AS_HEX_STR(sizeof(x))
+#define SIZEOF_AS_HEX_STR(x) (sizeof(x) * 2 + 1)
 
 #define UUID_STRLEN 37
 
@@ -109,12 +104,55 @@ static int load_unique_id(const char* keyDirectory) {
   return GS_OK;
 }
 
+static char* read_file_to_string(FILE* fd) {
+  size_t len = 0;
+  size_t cap = 4096;
+  char* buf = malloc(cap);
+  if (buf == NULL)
+    return NULL;
+
+  while (true) {
+    if (cap - len < 1024) {
+      if (cap > SIZE_MAX / 2) {
+        free(buf);
+        return NULL;
+      }
+      size_t new_cap = cap * 2;
+      char* new_buf = realloc(buf, new_cap);
+      if (new_buf == NULL) {
+        free(buf);
+        return NULL;
+      }
+      buf = new_buf;
+      cap = new_cap;
+    }
+
+    size_t n = fread(buf + len, 1, cap - len - 1, fd);
+    len += n;
+    if (n == 0)
+      break;
+  }
+
+  if (ferror(fd) || len == 0) {
+    free(buf);
+    return NULL;
+  }
+
+  buf[len] = '\0';
+  return buf;
+}
+
 static int load_cert(const char* keyDirectory) {
   char certificateFilePath[PATH_MAX];
   snprintf(certificateFilePath, PATH_MAX, "%s/%s", keyDirectory, CERTIFICATE_FILE_NAME);
 
   char keyFilePath[PATH_MAX];
   snprintf(&keyFilePath[0], PATH_MAX, "%s/%s", keyDirectory, KEY_FILE_NAME);
+
+  free(cert_pem);
+  cert_pem = NULL;
+  free(key_pem);
+  key_pem = NULL;
 
   FILE *fd = fopen(certificateFilePath, "r");
   if (fd == NULL) {
@@ -135,31 +173,29 @@ static int load_cert(const char* keyDirectory) {
     return GS_FAILED;
   }
 
-  if (!(cert = PEM_read_X509(fd, NULL, NULL, NULL))) {
+  cert_pem = read_file_to_string(fd);
+  fclose(fd);
+  if (cert_pem == NULL) {
     gs_error = "Error loading cert into memory";
     return GS_FAILED;
   }
 
-  rewind(fd);
-
-  int c;
-  int length = 0;
-  while ((c = fgetc(fd)) != EOF) {
-    sprintf(cert_hex + length, "%02x", c);
-    length += 2;
-  }
-  cert_hex[length] = 0;
-
-  fclose(fd);
-
   fd = fopen(keyFilePath, "r");
   if (fd == NULL) {
+    free(cert_pem);
+    cert_pem = NULL;
     gs_error = "Error loading key into memory";
     return GS_FAILED;
   }
 
-  PEM_read_PrivateKey(fd, &privateKey, NULL, NULL);
+  key_pem = read_file_to_string(fd);
   fclose(fd);
+  if (key_pem == NULL) {
+    free(cert_pem);
+    cert_pem = NULL;
+    gs_error = "Error loading key into memory";
+    return GS_FAILED;
+  }
 
   return GS_OK;
 }
@@ -308,101 +344,26 @@ static void bytes_to_hex(unsigned char *in, char *out, size_t len) {
   out[len * 2] = 0;
 }
 
-static void hex_to_bytes(const char *in, unsigned char* out, size_t len) {
-  for (int count = 0; count < len; count += 2) {
-    sscanf(&in[count], "%2hhx", &out[count / 2]);
-  }
-}
+static char* build_pairing_url(PSERVER_DATA server, const HTTP_REQUEST_DATA* req) {
+  const char* scheme = req->useHttps ? "https" : "http";
+  unsigned short port = req->useHttps ? (server->httpsPort ? server->httpsPort : 47984) : server->httpPort;
+  const char* path = req->path != NULL ? req->path : "";
+  bool hasQuery = req->query != NULL && req->query[0] != '\0';
+  const char* querySep = hasQuery ? "?" : "";
+  const char* query = hasQuery ? req->query : "";
 
-static int sign_it(const char *msg, size_t mlen, unsigned char **sig, size_t *slen, EVP_PKEY *pkey) {
-  int result = GS_FAILED;
+  int len = snprintf(NULL, 0, "%s://%s:%u%s%s%s",
+                     scheme, server->serverInfo.address, port, path, querySep, query);
+  if (len < 0)
+    return NULL;
 
-  *sig = NULL;
-  *slen = 0;
+  char* url = malloc((size_t)len + 1);
+  if (url == NULL)
+    return NULL;
 
-  EVP_MD_CTX *ctx = EVP_MD_CTX_create();
-  if (ctx == NULL)
-    return GS_FAILED;
-
-  int rc = EVP_DigestSignInit(ctx, NULL, EVP_sha256(), NULL, pkey);
-  if (rc != 1)
-    goto cleanup;
-
-  rc = EVP_DigestSignUpdate(ctx, msg, mlen);
-  if (rc != 1)
-    goto cleanup;
-
-  size_t req = 0;
-  rc = EVP_DigestSignFinal(ctx, NULL, &req);
-  if (rc != 1 || !(req > 0))
-    goto cleanup;
-
-  *sig = OPENSSL_malloc(req);
-  if (*sig == NULL)
-    goto cleanup;
-
-  *slen = req;
-  rc = EVP_DigestSignFinal(ctx, *sig, slen);
-  if (rc != 1 || req != *slen)
-    goto cleanup;
-
-  result = GS_OK;
-
-  cleanup:
-  EVP_MD_CTX_destroy(ctx);
-  ctx = NULL;
-
-  return result;
-}
-
-static bool verifySignature(const char *data, int dataLength, char *signature, int signatureLength, const char *cert) {
-    X509* x509;
-    BIO* bio = BIO_new(BIO_s_mem());
-    BIO_puts(bio, cert);
-    x509 = PEM_read_bio_X509(bio, NULL, NULL, NULL);
-
-    BIO_free(bio);
-
-    if (!x509) {
-        return false;
-    }
-
-    EVP_PKEY* pubKey = X509_get_pubkey(x509);
-    EVP_MD_CTX *mdctx = NULL;
-    mdctx = EVP_MD_CTX_create();
-    EVP_DigestVerifyInit(mdctx, NULL, EVP_sha256(), NULL, pubKey);
-    EVP_DigestVerifyUpdate(mdctx, data, dataLength);
-    int result = EVP_DigestVerifyFinal(mdctx, signature, signatureLength);
-
-    X509_free(x509);
-    EVP_PKEY_free(pubKey);
-    EVP_MD_CTX_destroy(mdctx);
-
-    return result > 0;
-}
-
-static void encrypt(const unsigned char *plaintext, int plaintextLen, const unsigned char *key, unsigned char *ciphertext) {
-  EVP_CIPHER_CTX* cipher = EVP_CIPHER_CTX_new();
-
-  EVP_EncryptInit(cipher, EVP_aes_128_ecb(), key, NULL);
-  EVP_CIPHER_CTX_set_padding(cipher, 0);
-
-  int ciphertextLen = 0;
-  EVP_EncryptUpdate(cipher, ciphertext, &ciphertextLen, plaintext, plaintextLen);
-
-  EVP_CIPHER_CTX_free(cipher);
-}
-
-static void decrypt(const unsigned char *ciphertext, int ciphertextLen, const unsigned char *key, unsigned char *plaintext) {
-  EVP_CIPHER_CTX* cipher = EVP_CIPHER_CTX_new();
-
-  EVP_DecryptInit(cipher, EVP_aes_128_ecb(), key, NULL);
-  EVP_CIPHER_CTX_set_padding(cipher, 0);
-
-  int plaintextLen = 0;
-  EVP_DecryptUpdate(cipher, plaintext, &plaintextLen, ciphertext, ciphertextLen);
-
-  EVP_CIPHER_CTX_free(cipher);
+  snprintf(url, (size_t)len + 1, "%s://%s:%u%s%s%s",
+           scheme, server->serverInfo.address, port, path, querySep, query);
+  return url;
 }
 
 int gs_unpair(PSERVER_DATA server) {
@@ -424,249 +385,135 @@ int gs_unpair(PSERVER_DATA server) {
 }
 
 int gs_pair(PSERVER_DATA server, char* pin) {
-  int ret = GS_OK;
-  char* result = NULL;
-  size_t url_max_len = 16384;
-  char* url = malloc(url_max_len);
-  uuid_t uuid;
-  char uuid_str[UUID_STRLEN];
-  char* plaincert = NULL;
-  char* challenge_response = NULL;
-  char* pairing_secret = NULL;
-  char* client_pairing_secret = NULL;
-  char* client_pairing_secret_hex = NULL;
-  PHTTP_DATA data = NULL;
-
   if (server->paired) {
     gs_error = "Already paired";
-    ret = GS_WRONG_STATE;
+    return GS_WRONG_STATE;
+  }
+
+  int ret = GS_FAILED;
+  int status = LI_PS_FAILED;
+  char* unverified_cert_pem = NULL;
+  const char* transport_error = NULL;
+  PPAIRING_CONTEXT ctx = NULL;
+  PHTTP_DATA data = NULL;
+
+  PAIRING_CONFIG config = { 0 };
+  config.pin = pin;
+  config.clientCertPem = cert_pem;
+  config.clientKeyPem = key_pem;
+  config.uniqueId = server->isNvidiaSoftware ? NULL : unique_id;
+  config.appVersion = server->serverInfo.serverInfoAppVersion;
+
+  ctx = LiAllocatePairingContext(&config);
+  if (ctx == NULL) {
+    gs_error = "Failed to initialize pairing";
+    ret = GS_FAILED;
     goto cleanup;
   }
 
-  unsigned char salt_data[16];
-  char salt_hex[SIZEOF_AS_HEX_STR(salt_data)];
-  RAND_bytes(salt_data, sizeof(salt_data));
-  bytes_to_hex(salt_data, salt_hex, sizeof(salt_data));
-
-  uuid_generate_random(uuid);
-  uuid_unparse(uuid, uuid_str);
-  snprintf(url, url_max_len, "http://%s:%u/pair?uniqueid=%s&uuid=%s&devicename=roth&updateState=1&phrase=getservercert&salt=%s&clientcert=%s", server->serverInfo.address, server->httpPort, unique_id, uuid_str, salt_hex, cert_hex);
   data = http_create_data();
-  if (data == NULL)
-    return GS_OUT_OF_MEMORY;
-  else if ((ret = http_request(url, data)) != GS_OK)
-    goto cleanup;
-
-  if ((ret = xml_status(data->memory, data->size) != GS_OK))
-    goto cleanup;
-  else if ((ret = xml_search(data->memory, data->size, "paired", &result)) != GS_OK)
-    goto cleanup;
-
-  if (strcmp(result, "1") != 0) {
-    gs_error = "Pairing failed";
-    ret = GS_FAILED;
+  if (data == NULL) {
+    gs_error = "Out of memory";
+    ret = GS_OUT_OF_MEMORY;
     goto cleanup;
   }
 
-  free(result);
-  result = NULL;
-  if ((ret = xml_search(data->memory, data->size, "plaincert", &result)) != GS_OK)
-    goto cleanup;
+  const uint8_t* prev_body = NULL;
+  size_t prev_body_len = 0;
 
+  while (true) {
+    PHTTP_REQUEST_DATA req = NULL;
+    status = LiNextPairingStep(ctx, &req, prev_body, prev_body_len);
+    if (status != LI_PS_SEND_REQ || req == NULL)
+      break;
 
-  size_t plaincertlen = strlen(result)/2;
-  plaincert = malloc(plaincertlen + 1);
-  hex_to_bytes(result, plaincert, plaincertlen*2);
-  plaincert[plaincertlen] = 0;
+    prev_body = NULL;
+    prev_body_len = 0;
 
-  unsigned char salt_pin[sizeof(salt_data) + 4];
-  unsigned char aes_key[32]; // Must fit SHA256
-  memcpy(salt_pin, salt_data, sizeof(salt_data));
-  memcpy(salt_pin+sizeof(salt_data), pin, 4);
+    if (req->unverifiedCertPem != NULL) {
+      char* cert_copy = strdup(req->unverifiedCertPem);
+      if (cert_copy == NULL) {
+        if (transport_error == NULL)
+          transport_error = "Out of memory";
+        LiFreeHttpRequestData(req);
+        continue;
+      }
+      free(unverified_cert_pem);
+      unverified_cert_pem = cert_copy;
+    }
 
-  int hash_length = server->serverMajorVersion >= 7 ? 32 : 20;
-  if (server->serverMajorVersion >= 7)
-    SHA256(salt_pin, sizeof(salt_pin), aes_key);
-  else
-    SHA1(salt_pin, sizeof(salt_pin), aes_key);
+    char* url = build_pairing_url(server, req);
+    if (url == NULL) {
+      if (transport_error == NULL)
+        transport_error = "Out of memory";
+      LiFreeHttpRequestData(req);
+      continue;
+    }
 
-  unsigned char challenge_data[16];
-  unsigned char challenge_enc[sizeof(challenge_data)];
-  char challenge_hex[SIZEOF_AS_HEX_STR(challenge_enc)];
-  RAND_bytes(challenge_data, sizeof(challenge_data));
-  encrypt(challenge_data, sizeof(challenge_data), aes_key, challenge_enc);
-  bytes_to_hex(challenge_enc, challenge_hex, sizeof(challenge_enc));
+    int http_ret = http_request_ex(url,
+                                   req->postBody,
+                                   req->postBodyLength,
+                                   req->contentType,
+                                   req->timeoutMs,
+                                   req->useHttps ? unverified_cert_pem : NULL,
+                                   data);
+    free(url);
+    LiFreeHttpRequestData(req);
 
-  uuid_generate_random(uuid);
-  uuid_unparse(uuid, uuid_str);
-  snprintf(url, url_max_len, "http://%s:%u/pair?uniqueid=%s&uuid=%s&devicename=roth&updateState=1&clientchallenge=%s", server->serverInfo.address, server->httpPort, unique_id, uuid_str, challenge_hex);
-  if ((ret = http_request(url, data)) != GS_OK)
-    goto cleanup;
+    if (http_ret != GS_OK) {
+      if (transport_error == NULL)
+        transport_error = gs_error;
+      continue;
+    }
 
-  free(result);
-  result = NULL;
-  if ((ret = xml_status(data->memory, data->size) != GS_OK))
-    goto cleanup;
-  else if ((ret = xml_search(data->memory, data->size, "paired", &result)) != GS_OK)
-    goto cleanup;
-
-  if (strcmp(result, "1") != 0) {
-    gs_error = "Pairing failed";
-    ret = GS_FAILED;
-    goto cleanup;
+    prev_body = (const uint8_t*)data->memory;
+    prev_body_len = data->size;
   }
 
-  free(result);
-  result = NULL;
-  if (xml_search(data->memory, data->size, "challengeresponse", &result) != GS_OK) {
-    ret = GS_INVALID;
-    goto cleanup;
-  }
-
-  char challenge_response_data_enc[64];
-  char challenge_response_data[sizeof(challenge_response_data_enc)];
-
-  if (strlen(result) / 2 > sizeof(challenge_response_data_enc)) {
-    gs_error = "Server challenge response too big";
-    ret = GS_FAILED;
-    goto cleanup;
-  }
-
-  hex_to_bytes(result, challenge_response_data_enc, strlen(result));
-  decrypt(challenge_response_data_enc, sizeof(challenge_response_data_enc), aes_key, challenge_response_data);
-
-  char client_secret_data[16];
-  RAND_bytes(client_secret_data, sizeof(client_secret_data));
-
-  const ASN1_BIT_STRING *asnSignature;
-  X509_get0_signature(&asnSignature, NULL, cert);
-
-  challenge_response = malloc(16 + ASN1_STRING_length(asnSignature) + sizeof(client_secret_data));
-  char challenge_response_hash[32];
-  char challenge_response_hash_enc[sizeof(challenge_response_hash)];
-  char challenge_response_hex[SIZEOF_AS_HEX_STR(challenge_response_hash_enc)];
-  memcpy(challenge_response, challenge_response_data + hash_length, 16);
-  memcpy(challenge_response + 16, ASN1_STRING_get0_data(asnSignature), ASN1_STRING_length(asnSignature));
-  memcpy(challenge_response + 16 + ASN1_STRING_length(asnSignature), client_secret_data, sizeof(client_secret_data));
-  if (server->serverMajorVersion >= 7)
-    SHA256(challenge_response, 16 + ASN1_STRING_length(asnSignature) + sizeof(client_secret_data), challenge_response_hash);
-  else
-    SHA1(challenge_response, 16 + ASN1_STRING_length(asnSignature) + sizeof(client_secret_data), challenge_response_hash);
-
-  encrypt(challenge_response_hash, sizeof(challenge_response_hash), aes_key, challenge_response_hash_enc);
-  bytes_to_hex(challenge_response_hash_enc, challenge_response_hex, sizeof(challenge_response_hash_enc));
-
-  uuid_generate_random(uuid);
-  uuid_unparse(uuid, uuid_str);
-  snprintf(url, url_max_len, "http://%s:%u/pair?uniqueid=%s&uuid=%s&devicename=roth&updateState=1&serverchallengeresp=%s", server->serverInfo.address, server->httpPort, unique_id, uuid_str, challenge_response_hex);
-  if ((ret = http_request(url, data)) != GS_OK)
-    goto cleanup;
-
-  free(result);
-  result = NULL;
-  if ((ret = xml_status(data->memory, data->size) != GS_OK))
-    goto cleanup;
-  else if ((ret = xml_search(data->memory, data->size, "paired", &result)) != GS_OK)
-    goto cleanup;
-
-  if (strcmp(result, "1") != 0) {
-    gs_error = "Pairing failed";
-    ret = GS_FAILED;
-    goto cleanup;
-  }
-
-  free(result);
-  result = NULL;
-  if (xml_search(data->memory, data->size, "pairingsecret", &result) != GS_OK) {
-    ret = GS_INVALID;
-    goto cleanup;
-  }
-
-  size_t pairing_secret_len = strlen(result) / 2;
-  if (pairing_secret_len <= 16) {
-    ret = GS_INVALID;
-    goto cleanup;
-  }
-
-  pairing_secret = malloc(pairing_secret_len);
-  hex_to_bytes(result, pairing_secret, pairing_secret_len*2);
-  if (!verifySignature(pairing_secret, 16, pairing_secret+16, pairing_secret_len-16, plaincert)) {
-    gs_error = "MITM attack detected";
-    ret = GS_FAILED;
-    goto cleanup;
-  }
-
-  unsigned char *signature = NULL;
-  size_t s_len;
-  if (sign_it(client_secret_data, sizeof(client_secret_data), &signature, &s_len, privateKey) != GS_OK) {
-      gs_error = "Failed to sign data";
+  switch (status) {
+    case LI_PS_OK:
+      server->paired = true;
+      ret = GS_OK;
+      break;
+    case LI_PS_INCORRECT_PIN:
+      gs_error = "Incorrect PIN";
       ret = GS_FAILED;
-      goto cleanup;
+      break;
+    case LI_PS_ALREADY_IN_PROGRESS:
+      gs_error = "Another device is already pairing";
+      ret = GS_FAILED;
+      break;
+    case LI_PS_CRYPTO_ERROR:
+      gs_error = "Pairing failed due to a cryptographic error";
+      ret = GS_FAILED;
+      break;
+    case LI_PS_INVALID_RESP:
+      gs_error = "Invalid response from server";
+      ret = GS_INVALID;
+      break;
+    case LI_PS_MISSING_RESP:
+      gs_error = transport_error != NULL ? transport_error : "No response from server";
+      ret = GS_FAILED;
+      break;
+    case LI_PS_SERVER_ERROR:
+      gs_error = "Server error";
+      ret = GS_FAILED;
+      break;
+    case LI_PS_FAILED:
+    default:
+      gs_error = "Pairing failed";
+      ret = GS_FAILED;
+      break;
   }
 
-  client_pairing_secret = malloc(sizeof(client_secret_data) + s_len);
-  client_pairing_secret_hex = malloc(LEN_AS_HEX_STR(sizeof(client_secret_data) + s_len));
-  memcpy(client_pairing_secret, client_secret_data, sizeof(client_secret_data));
-  memcpy(client_pairing_secret + sizeof(client_secret_data), signature, s_len);
-  bytes_to_hex(client_pairing_secret, client_pairing_secret_hex, sizeof(client_secret_data) + s_len);
-
-  uuid_generate_random(uuid);
-  uuid_unparse(uuid, uuid_str);
-  snprintf(url, url_max_len, "http://%s:%u/pair?uniqueid=%s&uuid=%s&devicename=roth&updateState=1&clientpairingsecret=%s", server->serverInfo.address, server->httpPort, unique_id, uuid_str, client_pairing_secret_hex);
-  if ((ret = http_request(url, data)) != GS_OK)
-    goto cleanup;
-
-  free(result);
-  result = NULL;
-  if ((ret = xml_status(data->memory, data->size) != GS_OK))
-    goto cleanup;
-  else if ((ret = xml_search(data->memory, data->size, "paired", &result)) != GS_OK)
-    goto cleanup;
-
-  if (strcmp(result, "1") != 0) {
-    gs_error = "Pairing failed";
-    ret = GS_FAILED;
-    goto cleanup;
-  }
-
-  uuid_generate_random(uuid);
-  uuid_unparse(uuid, uuid_str);
-  snprintf(url, url_max_len, "https://%s:%u/pair?uniqueid=%s&uuid=%s&devicename=roth&updateState=1&phrase=pairchallenge", server->serverInfo.address, server->httpsPort, unique_id, uuid_str);
-  if ((ret = http_request(url, data)) != GS_OK)
-    goto cleanup;
-
-  free(result);
-  result = NULL;
-  if ((ret = xml_status(data->memory, data->size) != GS_OK))
-    goto cleanup;
-  else if ((ret = xml_search(data->memory, data->size, "paired", &result)) != GS_OK)
-    goto cleanup;
-
-  if (strcmp(result, "1") != 0) {
-    gs_error = "Pairing failed";
-    ret = GS_FAILED;
-    goto cleanup;
-  }
-
-  server->paired = true;
-
-  cleanup:
-  if (ret != GS_OK)
-    gs_unpair(server);
-
-  free(url);
-  free(plaincert);
-  free(challenge_response);
-  free(pairing_secret);
-  free(client_pairing_secret);
-  free(client_pairing_secret_hex);
-  free(result);
-
+cleanup:
+  free(unverified_cert_pem);
   http_free_data(data);
+  LiFreePairingContext(ctx);
 
   // If we failed when attempting to pair with a game running, that's likely the issue.
   // Sunshine supports pairing with an active session, but GFE does not.
-  if (ret != GS_OK && server->currentGame != 0) {
+  if (ret != GS_OK && server->isNvidiaSoftware && status == LI_PS_SERVER_ERROR && server->currentGame != 0) {
     gs_error = "The computer is currently in a game. You must close the game before pairing.";
     ret = GS_WRONG_STATE;
   }

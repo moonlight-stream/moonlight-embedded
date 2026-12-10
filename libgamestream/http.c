@@ -130,7 +130,6 @@ int http_init(const char* keyDirectory, int logLevel) {
   snprintf(keyFilePath, sizeof(keyFilePath), "%s/%s", keyDirectory, KEY_FILE_NAME);
 
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
-  curl_easy_setopt(curl, CURLOPT_SSLENGINE_DEFAULT, 1L);
   curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE,"PEM");
   curl_easy_setopt(curl, CURLOPT_SSLCERT, certificateFilePath);
   curl_easy_setopt(curl, CURLOPT_SSLKEYTYPE, "PEM");

@@ -38,7 +38,6 @@
 #include <openssl/rand.h>
 
 #define UNIQUE_FILE_NAME "uniqueid.dat"
-#define P12_FILE_NAME "client.p12"
 
 #define UNIQUEID_BYTES 8
 #define UNIQUEID_CHARS (UNIQUEID_BYTES*2)
@@ -158,13 +157,20 @@ static int load_cert(const char* keyDirectory) {
   if (fd == NULL) {
     printf("Generating certificate...");
     CERT_KEY_PAIR cert = mkcert_generate();
+    if (cert.x509 == NULL || cert.pkey == NULL) {
+      printf("failed\n");
+      mkcert_free(cert);
+      gs_error = "Can't generate certificate";
+      return GS_FAILED;
+    }
     printf("done\n");
 
-    char p12FilePath[PATH_MAX];
-    snprintf(p12FilePath, PATH_MAX, "%s/%s", keyDirectory, P12_FILE_NAME);
-
-    mkcert_save(certificateFilePath, p12FilePath, keyFilePath, cert);
+    int save_ret = mkcert_save(certificateFilePath, keyFilePath, cert);
     mkcert_free(cert);
+    if (save_ret != 0) {
+      gs_error = "Can't save certificate";
+      return GS_FAILED;
+    }
     fd = fopen(certificateFilePath, "r");
   }
 

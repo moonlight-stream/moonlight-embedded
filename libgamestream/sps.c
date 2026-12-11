@@ -21,19 +21,41 @@
 
 #include "h264_stream.h"
 
-static h264_stream_t* h264_stream;
+#include <limits.h>
+#include <string.h>
+
+#define MAX_SPS_EXTRA_SIZE 32
+
 static int initial_width, initial_height;
 
 void gs_sps_init(int width, int height) {
-  h264_stream = h264_new();
   initial_width = width;
   initial_height = height;
 }
 
-void gs_sps_fix(PLENTRY sps, int flags, uint8_t* out_buf, uint32_t* out_offset) {
-  int start_len = sps->data[2] == 0x01 ? 3 : 4;
+bool gs_sps_fix(PLENTRY sps, int flags, uint8_t* out_buf, uint32_t out_size, uint32_t* out_offset) {
+  if (sps == NULL || sps->data == NULL || sps->length <= 0 ||
+      out_buf == NULL || out_offset == NULL || *out_offset > out_size) {
+    return false;
+  }
 
-  read_nal_unit(h264_stream, sps->data+start_len, sps->length-start_len);
+  uint32_t remaining = out_size - *out_offset;
+  h264_stream_t* h264_stream = h264_new();
+  if (h264_stream == NULL) {
+    goto fallback;
+  }
+
+  int nal_start, nal_end;
+  if (find_nal_unit((uint8_t*)sps->data, sps->length, &nal_start, &nal_end) <= 0 ||
+      (nal_start != 3 && nal_start != 4) || nal_end != sps->length) {
+    h264_free(h264_stream);
+    goto fallback;
+  }
+
+  if (read_nal_unit(h264_stream, (uint8_t*)sps->data + nal_start, nal_end - nal_start) < 0) {
+    h264_free(h264_stream);
+    goto fallback;
+  }
 
   // Some decoders rely on H264 level to decide how many buffers are needed
   // Since we only need one frame buffered, we'll set level as low as we can
@@ -76,8 +98,36 @@ void gs_sps_fix(PLENTRY sps, int flags, uint8_t* out_buf, uint32_t* out_offset) 
     h264_stream->sps->vui.max_bits_per_mb_denom = 1;
   }
 
-  memcpy(out_buf+*out_offset, sps->data, start_len);
-  *out_offset += start_len;
+  if (remaining < (uint32_t)nal_start ||
+      (uint32_t)(nal_end - nal_start) > (uint32_t)INT_MAX - MAX_SPS_EXTRA_SIZE) {
+    h264_free(h264_stream);
+    goto fallback;
+  }
 
-  *out_offset += write_nal_unit(h264_stream, out_buf+*out_offset, 128);
+  uint32_t desired_write_size = (uint32_t)(nal_end - nal_start) + MAX_SPS_EXTRA_SIZE;
+  uint32_t avail_write_size = remaining - (uint32_t)(nal_start - 1);
+  uint32_t write_size = desired_write_size < avail_write_size ? desired_write_size : avail_write_size;
+  if (write_size > (uint32_t)INT_MAX) {
+    write_size = (uint32_t)INT_MAX;
+  }
+
+  // write_nal_unit prepends a leading 0x00 byte at out_buf[*out_offset + nal_start - 1],
+  // which we overwrite below with the original Annex B start sequence.
+  int write_len = write_nal_unit(h264_stream, out_buf + *out_offset + nal_start - 1, (int)write_size);
+  h264_free(h264_stream);
+
+  if (write_len > 1) {
+    memcpy(out_buf + *out_offset, sps->data, nal_start);
+    *out_offset += (uint32_t)nal_start + (uint32_t)(write_len - 1);
+    return true;
+  }
+
+fallback:
+  if ((uint32_t)sps->length > remaining) {
+    return false;
+  }
+
+  memcpy(out_buf + *out_offset, sps->data, sps->length);
+  *out_offset += (uint32_t)sps->length;
+  return true;
 }

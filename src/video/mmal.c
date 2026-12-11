@@ -238,6 +238,7 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       if ((buf = mmal_queue_get(pool_in->queue)) != NULL) {
         buf->flags = 0;
         buf->offset = 0;
+        buf->length = 0;
         buf->pts = buf->dts = MMAL_TIME_UNKNOWN;
       } else {
         fprintf(stderr, "Video buffer full\n");
@@ -252,10 +253,14 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       first_entry = true;
     }
 
-    if (entry->bufferType == BUFFER_TYPE_SPS)
-      gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->data, &buf->length);
-    else {
-      if (entry->length + buf->length > buf->alloc_size) {
+    if (entry->bufferType == BUFFER_TYPE_SPS) {
+      if (!gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->data, buf->alloc_size, &buf->length)) {
+        fprintf(stderr, "Video decoder buffer too small\n");
+        mmal_buffer_header_release(buf);
+        return DR_NEED_IDR;
+      }
+    } else {
+      if (entry->length < 0 || (uint32_t)entry->length > buf->alloc_size || buf->length > buf->alloc_size - (uint32_t)entry->length) {
         fprintf(stderr, "Video decoder buffer too small\n");
         mmal_buffer_header_release(buf);
         return DR_NEED_IDR;

@@ -237,9 +237,20 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       }
     }
 
-    if (entry->bufferType == BUFFER_TYPE_SPS)
-      gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->pBuffer, &buf->nFilledLen);
-    else {
+    if (entry->bufferType == BUFFER_TYPE_SPS) {
+      if (!gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->pBuffer, buf->nAllocLen, &buf->nFilledLen)) {
+        fprintf(stderr, "Video decoder buffer too small\n");
+        buf->nFilledLen = 0;
+        OMX_EmptyThisBuffer(ILC_GET_HANDLE(video_decode), buf);
+        return DR_NEED_IDR;
+      }
+    } else {
+      if (entry->length < 0 || (uint32_t)entry->length > buf->nAllocLen || buf->nFilledLen > buf->nAllocLen - (uint32_t)entry->length) {
+        fprintf(stderr, "Video decoder buffer too small\n");
+        buf->nFilledLen = 0;
+        OMX_EmptyThisBuffer(ILC_GET_HANDLE(video_decode), buf);
+        return DR_NEED_IDR;
+      }
       memcpy(buf->pBuffer + buf->nFilledLen, entry->data, entry->length);
       buf->nFilledLen += entry->length;
     }

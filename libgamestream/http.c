@@ -30,6 +30,8 @@
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 
+#define HTTP_MAX_RESPONSE_SIZE (16 * 1024 * 1024)
+
 static CURL *curl;
 
 static bool debug;
@@ -103,13 +105,22 @@ cleanup:
 
 static size_t _write_curl(void *contents, size_t size, size_t nmemb, void *userp)
 {
-  size_t realsize = size * nmemb;
-  PHTTP_DATA mem = (PHTTP_DATA)userp;
-
-  mem->memory = realloc(mem->memory, mem->size + realsize + 1);
-  if(mem->memory == NULL)
+  if (size != 0 && nmemb > SIZE_MAX / size)
     return 0;
 
+  size_t realsize = size * nmemb;
+  if (realsize == 0)
+    return 0;
+
+  PHTTP_DATA mem = (PHTTP_DATA)userp;
+  if (realsize > HTTP_MAX_RESPONSE_SIZE || mem->size > HTTP_MAX_RESPONSE_SIZE - realsize)
+    return 0;
+
+  char *new_mem = realloc(mem->memory, mem->size + realsize + 1);
+  if (new_mem == NULL)
+    return 0;
+
+  mem->memory = new_mem;
   memcpy(&(mem->memory[mem->size]), contents, realsize);
   mem->size += realsize;
   mem->memory[mem->size] = 0;
@@ -136,6 +147,7 @@ int http_init(const char* keyDirectory, int logLevel) {
   curl_easy_setopt(curl, CURLOPT_SSLKEY, keyFilePath);
   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 0L);
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _write_curl);
+  curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)HTTP_MAX_RESPONSE_SIZE);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
   curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, 0L);
 

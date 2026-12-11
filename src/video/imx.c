@@ -254,10 +254,12 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
   while (read(clearpipefd[0], &frame, sizeof(int)) > 0)
     vpu_clear(frame);
 
-  if (vpu_decode(decodeUnit)) {
+  int ret = vpu_decode(decodeUnit);
+  if (ret > 0) {
     frame = vpu_get_frame();
     write(pipefd[1], &frame, sizeof(int));
   }
+  return ret < 0 ? DR_NEED_IDR : DR_OK;
 }
 
 static void decoder_renderer_cleanup() {

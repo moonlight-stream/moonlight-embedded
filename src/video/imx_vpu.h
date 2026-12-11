@@ -32,7 +32,7 @@ struct vpu_buf {
 bool vpu_init();
 void vpu_setup(struct vpu_buf* buffers[], int bufferCount, int stride, int height);
 
-bool vpu_decode(PDECODE_UNIT decodeUnit);
+int vpu_decode(PDECODE_UNIT decodeUnit);
 int vpu_get_frame();
 void vpu_clear(int disp_clr_index);
 

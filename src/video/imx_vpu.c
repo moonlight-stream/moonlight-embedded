@@ -159,27 +159,38 @@ int vpu_get_frame() {
   return currentFrame;
 }
 
-bool vpu_decode(PDECODE_UNIT decodeUnit) {
+int vpu_decode(PDECODE_UNIT decodeUnit) {
   Uint32 space;
   PhysicalAddress pa_read_ptr, pa_write_ptr;
+  if (decodeUnit->fullLength <= 0 || (Uint32)decodeUnit->fullLength > STREAM_BUF_SIZE) {
+    fprintf(stderr, "Frame too large for VPU stream buffer: %d\n", decodeUnit->fullLength);
+    return -1;
+  }
   if (vpu_DecGetBitstreamBuffer(handle, &pa_read_ptr, &pa_write_ptr, &space) != RETCODE_SUCCESS) {
     fprintf(stderr, "Can't get video decoder buffer\n");
     exit(EXIT_FAILURE);
   }
+  if (pa_write_ptr < mem_desc.phy_addr || pa_write_ptr >= mem_desc.phy_addr + STREAM_BUF_SIZE) {
+    fprintf(stderr, "Invalid VPU write pointer\n");
+    return -1;
+  }
   Uint32 target_addr = mem_desc.virt_uaddr + (pa_write_ptr - mem_desc.phy_addr);
 
-  if (space < decodeUnit->fullLength) {
-    fprintf(stderr, "Not enough space in buffer %d/%d\n", decodeUnit->fullLength, space);
+  if (space < (Uint32)decodeUnit->fullLength) {
+    fprintf(stderr, "Not enough space in buffer %d/%u\n", decodeUnit->fullLength, space);
+    return -1;
   }
 
   PLENTRY entry = decodeUnit->bufferList;
-  int written = 0;
   while (entry != NULL) {
-    if ( (target_addr + entry->length) > mem_desc.virt_uaddr + STREAM_BUF_SIZE) {
-      int room = mem_desc.virt_uaddr + STREAM_BUF_SIZE - target_addr;
+    if (entry->length <= 0 || (Uint32)entry->length > STREAM_BUF_SIZE) {
+      return -1;
+    }
+    Uint32 room = (mem_desc.virt_uaddr + STREAM_BUF_SIZE) - target_addr;
+    if ((Uint32)entry->length > room) {
       memcpy((void *)target_addr, entry->data, room);
-      memcpy((void *)mem_desc.virt_uaddr, entry->data + room, entry->length - room);
-      target_addr = mem_desc.virt_uaddr + entry->length - room;
+      memcpy((void *)mem_desc.virt_uaddr, entry->data + room, (Uint32)entry->length - room);
+      target_addr = mem_desc.virt_uaddr + ((Uint32)entry->length - room);
     } else {
       memcpy((void *)target_addr, entry->data, entry->length);
       target_addr += entry->length;
@@ -224,7 +235,7 @@ bool vpu_decode(PDECODE_UNIT decodeUnit) {
   }
 
   if (outinfo.decodingSuccess & 0x10) {
-    return false;
+    return 0;
   } else if (outinfo.notSufficientPsBuffer) {
     fprintf(stderr, "Not enough space in stream buffer\n");
     exit(EXIT_FAILURE);
@@ -239,7 +250,7 @@ bool vpu_decode(PDECODE_UNIT decodeUnit) {
   }
 
   currentFrame = outinfo.indexFrameDisplay;
-  return true;
+  return 1;
 }
 
 void vpu_clear(int disp_clr_index) {

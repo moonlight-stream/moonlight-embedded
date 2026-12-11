@@ -233,8 +233,9 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
     goto cleanup;
   }
 
-  if (xml_status(data->memory, data->size) == GS_ERROR) {
-    ret = GS_ERROR;
+  int status_ret = xml_status(data->memory, data->size);
+  if (status_ret != GS_OK) {
+    ret = status_ret;
     goto cleanup;
   }
 
@@ -279,9 +280,14 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
   server->serverMajorVersion = atoi(server->serverInfo.serverInfoAppVersion);
   server->isNvidiaSoftware = strstr(stateText, "MJOLNIR") != NULL;
 
-  server->httpsPort = atoi(httpsPortText);
-  if (!server->httpsPort)
-    server->httpsPort = 47984;
+  server->httpsPort = 47984;
+  if (httpsPortText != NULL) {
+    errno = 0;
+    char* endptr = NULL;
+    long parsed_port = strtol(httpsPortText, &endptr, 10);
+    if (errno == 0 && endptr != httpsPortText && *endptr == '\0' && parsed_port > 0 && parsed_port <= 65535)
+      server->httpsPort = (unsigned short)parsed_port;
+  }
 
   if (strstr(stateText, "_SERVER_BUSY") == NULL) {
     // After GFE 2.8, current game remains set even after streaming
@@ -300,6 +306,9 @@ static int load_serverinfo(PSERVER_DATA server, bool https) {
 
   if (currentGameText != NULL)
     free(currentGameText);
+
+  if (stateText != NULL)
+    free(stateText);
 
   if (serverCodecModeSupportText != NULL)
     free(serverCodecModeSupportText);
@@ -541,9 +550,8 @@ int gs_applist(PSERVER_DATA server, PAPP_LIST *list) {
   snprintf(url, sizeof(url), "https://%s:%u/applist?uniqueid=%s&uuid=%s", server->serverInfo.address, server->httpsPort, unique_id, uuid_str);
   if (http_request(url, data) != GS_OK)
     ret = GS_IO_ERROR;
-  else if (xml_status(data->memory, data->size) == GS_ERROR)
-    ret = GS_ERROR;
-  else if (xml_applist(data->memory, data->size, list) != GS_OK)
+  else if ((ret = xml_status(data->memory, data->size)) == GS_OK &&
+           xml_applist(data->memory, data->size, list) != GS_OK)
     ret = GS_INVALID;
 
   http_free_data(data);

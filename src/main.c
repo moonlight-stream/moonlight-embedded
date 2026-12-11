@@ -61,7 +61,7 @@ static void applist(PSERVER_DATA server) {
   }
 
   for (int i = 1;list != NULL;i++) {
-    printf("%d. %s\n", i, list->name);
+    printf("%d. %s\n", i, list->name ? list->name : "");
     list = list->next;
   }
 }
@@ -74,7 +74,7 @@ static int get_app_id(PSERVER_DATA server, const char *name) {
   }
 
   while (list != NULL) {
-    if (strcmp(list->name, name) == 0)
+    if (list->name != NULL && strcmp(list->name, name) == 0)
       return list->id;
 
     list = list->next;

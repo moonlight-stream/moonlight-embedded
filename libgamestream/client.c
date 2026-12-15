@@ -19,7 +19,6 @@
 
 #include "http.h"
 #include "xml.h"
-#include "mkcert.h"
 #include "client.h"
 #include "errors.h"
 #include "limits.h"
@@ -28,11 +27,13 @@
 
 #include <sys/stat.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <arpa/inet.h>
 #include <uuid/uuid.h>
 #include <openssl/rand.h>
@@ -141,6 +142,41 @@ static char* read_file_to_string(FILE* fd) {
   return buf;
 }
 
+static int write_string_to_file(const char* path, const char* data, mode_t mode) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (fd < 0)
+    return -1;
+
+  FILE* file = fdopen(fd, "w");
+  if (file == NULL) {
+    close(fd);
+    return -1;
+  }
+
+  size_t len = strlen(data);
+  bool write_ok = fwrite(data, 1, len, file) == len;
+  bool close_ok = fclose(file) == 0;
+  return (write_ok && close_ok) ? 0 : -1;
+}
+
+static int save_client_keypair(const char* certFile, const char* keyFile, const CLIENT_KEYPAIR* keyPair) {
+  if (keyPair == NULL || keyPair->clientCertPem == NULL || keyPair->clientKeyPem == NULL)
+    return -1;
+
+  if (write_string_to_file(keyFile, keyPair->clientKeyPem, 0600) != 0) {
+    unlink(keyFile);
+    return -1;
+  }
+
+  if (write_string_to_file(certFile, keyPair->clientCertPem, 0644) != 0) {
+    unlink(certFile);
+    unlink(keyFile);
+    return -1;
+  }
+
+  return 0;
+}
+
 static int load_cert(const char* keyDirectory) {
   char certificateFilePath[PATH_MAX];
   snprintf(certificateFilePath, PATH_MAX, "%s/%s", keyDirectory, CERTIFICATE_FILE_NAME);
@@ -156,17 +192,25 @@ static int load_cert(const char* keyDirectory) {
   FILE *fd = fopen(certificateFilePath, "r");
   if (fd == NULL) {
     printf("Generating certificate...");
-    CERT_KEY_PAIR cert = mkcert_generate();
-    if (cert.x509 == NULL || cert.pkey == NULL) {
+    fflush(stdout);
+
+    // GeForce Experience requires RSA-2048 client certificates
+    const CLIENT_KEYPAIR_CONFIG keyConfig = {
+      .algorithm = "RSA",
+      .parameter = "2048",
+    };
+
+    PCLIENT_KEYPAIR keyPair = LiGenerateClientKeyPair(&keyConfig);
+    if (keyPair == NULL || keyPair->clientCertPem == NULL || keyPair->clientKeyPem == NULL) {
       printf("failed\n");
-      mkcert_free(cert);
+      LiFreeClientKeyPair(keyPair);
       gs_error = "Can't generate certificate";
       return GS_FAILED;
     }
     printf("done\n");
 
-    int save_ret = mkcert_save(certificateFilePath, keyFilePath, cert);
-    mkcert_free(cert);
+    int save_ret = save_client_keypair(certificateFilePath, keyFilePath, keyPair);
+    LiFreeClientKeyPair(keyPair);
     if (save_ret != 0) {
       gs_error = "Can't save certificate";
       return GS_FAILED;

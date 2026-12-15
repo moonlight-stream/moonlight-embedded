@@ -177,6 +177,44 @@ static int save_client_keypair(const char* certFile, const char* keyFile, const 
   return 0;
 }
 
+static PCLIENT_KEYPAIR generate_client_keypair(void) {
+  const char* key_algo = getenv("CLIENT_KEY_ALGORITHM");
+  const char* key_param = getenv("CLIENT_KEY_PARAMETER");
+
+  if (key_algo != NULL && key_algo[0] != '\0') {
+    const CLIENT_KEYPAIR_CONFIG customConfig = {
+      .algorithm = key_algo,
+      .parameter = key_param,
+    };
+
+    PCLIENT_KEYPAIR keyPair = LiGenerateClientKeyPair(&customConfig);
+    if (keyPair != NULL && keyPair->clientCertPem != NULL && keyPair->clientKeyPem != NULL) {
+      return keyPair;
+    }
+
+    LiFreeClientKeyPair(keyPair);
+    if (key_param != NULL && key_param[0] != '\0') {
+      fprintf(stderr,
+              "Failed to generate custom client key for algorithm %s with parameter %s - falling back to default RSA-2048\n",
+              key_algo,
+              key_param);
+    } else {
+      fprintf(stderr,
+              "Failed to generate custom client key for algorithm %s - falling back to default RSA-2048\n",
+              key_algo);
+    }
+  } else if (key_param != NULL && key_param[0] != '\0') {
+    fprintf(stderr, "Ignoring CLIENT_KEY_PARAMETER without CLIENT_KEY_ALGORITHM: %s\n", key_param);
+  }
+
+  // GeForce Experience requires RSA-2048 client certificates
+  const CLIENT_KEYPAIR_CONFIG defaultConfig = {
+    .algorithm = "RSA",
+    .parameter = "2048",
+  };
+  return LiGenerateClientKeyPair(&defaultConfig);
+}
+
 static int load_cert(const char* keyDirectory) {
   char certificateFilePath[PATH_MAX];
   snprintf(certificateFilePath, PATH_MAX, "%s/%s", keyDirectory, CERTIFICATE_FILE_NAME);
@@ -194,13 +232,7 @@ static int load_cert(const char* keyDirectory) {
     printf("Generating certificate...");
     fflush(stdout);
 
-    // GeForce Experience requires RSA-2048 client certificates
-    const CLIENT_KEYPAIR_CONFIG keyConfig = {
-      .algorithm = "RSA",
-      .parameter = "2048",
-    };
-
-    PCLIENT_KEYPAIR keyPair = LiGenerateClientKeyPair(&keyConfig);
+    PCLIENT_KEYPAIR keyPair = generate_client_keypair();
     if (keyPair == NULL || keyPair->clientCertPem == NULL || keyPair->clientKeyPem == NULL) {
       printf("failed\n");
       LiFreeClientKeyPair(keyPair);

@@ -195,24 +195,19 @@ static PCLIENT_KEYPAIR generate_client_keypair(void) {
     LiFreeClientKeyPair(keyPair);
     if (key_param != NULL && key_param[0] != '\0') {
       fprintf(stderr,
-              "Failed to generate custom client key for algorithm %s with parameter %s - falling back to default RSA-2048\n",
+              "Failed to generate custom client key for algorithm %s with parameter %s - falling back to default RSA-4096\n",
               key_algo,
               key_param);
     } else {
       fprintf(stderr,
-              "Failed to generate custom client key for algorithm %s - falling back to default RSA-2048\n",
+              "Failed to generate custom client key for algorithm %s - falling back to default RSA-4096\n",
               key_algo);
     }
   } else if (key_param != NULL && key_param[0] != '\0') {
     fprintf(stderr, "Ignoring CLIENT_KEY_PARAMETER without CLIENT_KEY_ALGORITHM: %s\n", key_param);
   }
 
-  // GeForce Experience requires RSA-2048 client certificates
-  const CLIENT_KEYPAIR_CONFIG defaultConfig = {
-    .algorithm = "RSA",
-    .parameter = "2048",
-  };
-  return LiGenerateClientKeyPair(&defaultConfig);
+  return LiGenerateClientKeyPair(NULL);
 }
 
 static int load_cert(const char* keyDirectory) {

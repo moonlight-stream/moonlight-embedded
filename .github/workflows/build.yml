@@ -55,7 +55,7 @@ jobs:
         run: ./build-single.sh ${{ matrix.target }} ${{ matrix.distro }} ${{ github.event.pull_request.head.sha || github.sha }}
 
       - name: Upload Package
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: Moonlight-${{ matrix.distro }}-${{ matrix.target }}
           path: |

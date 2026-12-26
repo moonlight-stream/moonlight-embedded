@@ -149,6 +149,8 @@ int http_init(const char* keyDirectory, int logLevel) {
   curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, _write_curl);
   curl_easy_setopt(curl, CURLOPT_MAXFILESIZE_LARGE, (curl_off_t)HTTP_MAX_RESPONSE_SIZE);
   curl_easy_setopt(curl, CURLOPT_FAILONERROR, 1L);
+  curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
+  curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 0L);
   curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, 0L);
 
   return GS_OK;
@@ -267,6 +269,22 @@ int http_request_ex(const char* url,
   } else if (data->memory == NULL) {
     gs_error = "Out of memory";
     ret = GS_OUT_OF_MEMORY;
+    goto cleanup;
+  }
+
+  long responseCode = 0;
+  CURLcode infoRes = curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &responseCode);
+  if (infoRes != CURLE_OK) {
+    gs_error = curl_easy_strerror(infoRes);
+    ret = GS_FAILED;
+    goto cleanup;
+  } else if (responseCode >= 300 && responseCode < 400) {
+    gs_error = "HTTP redirects are not allowed";
+    ret = GS_FAILED;
+    goto cleanup;
+  } else if (responseCode < 200 || responseCode >= 400) {
+    gs_error = "Unexpected HTTP status code";
+    ret = GS_FAILED;
     goto cleanup;
   }
 

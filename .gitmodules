@@ -4,3 +4,6 @@
 [submodule "third_party/SDL_GameControllerDB"]
 	path = third_party/SDL_GameControllerDB
 	url = https://github.com/gabomdq/SDL_GameControllerDB.git
+[submodule "third_party/mini-sps-patcher"]
+	path = third_party/mini-sps-patcher
+	url = https://github.com/cgutman/mini-sps-patcher.git

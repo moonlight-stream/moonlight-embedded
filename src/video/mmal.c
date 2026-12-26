@@ -33,7 +33,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Limelight.h>
 
-#include <sps.h>
+#include <sps_patcher.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -53,6 +53,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 static VCOS_SEMAPHORE_T semaphore;
 static MMAL_COMPONENT_T *decoder = NULL, *renderer = NULL;
 static MMAL_POOL_T *pool_in = NULL, *pool_out = NULL;
+static h264_sps_patch_config_t sps_patch_config;
 
 static void input_callback(MMAL_PORT_T *port, MMAL_BUFFER_HEADER_T *buf) {
   mmal_buffer_header_release(buf);
@@ -85,7 +86,18 @@ static int decoder_renderer_setup(int videoFormat, int width, int height, int re
 
   bcm_host_init();
   mmal_vc_init();
-  gs_sps_init(width, height);
+
+  memset(&sps_patch_config, 0, sizeof(sps_patch_config));
+  // Some decoders rely on H264 level to decide how many buffers are needed.
+  // Since we only need one frame buffered, we'll set level as low as we can
+  // for known resolution combinations. Otherwise leave the profile alone.
+  if (width == 1280 && height == 720)
+    sps_patch_config.level_idc = 32; // Max 5 buffered frames at 1280x720x60
+  else if (width == 1920 && height == 1080)
+    sps_patch_config.level_idc = 42; // Max 4 buffered frames at 1920x1080x60
+  sps_patch_config.num_ref_frames = 1;
+  sps_patch_config.flags = H264_SPS_PATCH_FLAG_ADD_OR_PATCH_BITSTREAM_RESTRICTIONS |
+                           H264_SPS_PATCH_FLAG_LEGACY_BITSTREAM_RESTRICTIONS;
 
   vcos_semaphore_create(&semaphore, "video_decoder", 1);
   if (mmal_component_create(MMAL_COMPONENT_DEFAULT_VIDEO_DECODER, &decoder) != MMAL_SUCCESS) {
@@ -253,21 +265,27 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       first_entry = true;
     }
 
+    uint8_t* patched_sps = NULL;
+    const uint8_t* src_data = (const uint8_t*)entry->data;
+    size_t src_len = (size_t)entry->length;
+
     if (entry->bufferType == BUFFER_TYPE_SPS) {
-      if (!gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->data, buf->alloc_size, &buf->length)) {
-        fprintf(stderr, "Video decoder buffer too small\n");
-        mmal_buffer_header_release(buf);
-        return DR_NEED_IDR;
+      size_t patched_len = 0;
+      if (h264_sps_patch(src_data, src_len, &sps_patch_config, &patched_sps, &patched_len) == H264_SPS_PATCH_OK) {
+        src_data = patched_sps;
+        src_len = patched_len;
       }
-    } else {
-      if (entry->length < 0 || (uint32_t)entry->length > buf->alloc_size || buf->length > buf->alloc_size - (uint32_t)entry->length) {
-        fprintf(stderr, "Video decoder buffer too small\n");
-        mmal_buffer_header_release(buf);
-        return DR_NEED_IDR;
-      }
-      memcpy(buf->data + buf->length, entry->data, entry->length);
-      buf->length += entry->length;
     }
+
+    if (src_len > buf->alloc_size - buf->length) {
+      h264_sps_patch_free(patched_sps);
+      fprintf(stderr, "Video decoder buffer too small\n");
+      mmal_buffer_header_release(buf);
+      return DR_NEED_IDR;
+    }
+    memcpy(buf->data + buf->length, src_data, src_len);
+    buf->length += (uint32_t)src_len;
+    h264_sps_patch_free(patched_sps);
 
     if (entry->bufferType != BUFFER_TYPE_PICDATA || entry->next == NULL || entry->next->bufferType != BUFFER_TYPE_PICDATA) {
       buf->flags |= MMAL_BUFFER_HEADER_FLAG_FRAME_END;

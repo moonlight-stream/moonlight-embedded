@@ -32,7 +32,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <Limelight.h>
 
-#include <sps.h>
+#include <sps_patcher.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -49,6 +49,7 @@ static COMPONENT_T *video_decode = NULL, *video_render = NULL;
 
 static int port_settings_changed;
 static int first_packet;
+static h264_sps_patch_config_t sps_patch_config;
 
 static int decoder_renderer_setup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags) {
   if (videoFormat != VIDEO_FORMAT_H264) {
@@ -57,7 +58,18 @@ static int decoder_renderer_setup(int videoFormat, int width, int height, int re
   }
 
   bcm_host_init();
-  gs_sps_init(width, height);
+
+  memset(&sps_patch_config, 0, sizeof(sps_patch_config));
+  // Some decoders rely on H264 level to decide how many buffers are needed.
+  // Since we only need one frame buffered, we'll set level as low as we can
+  // for known resolution combinations. Otherwise leave the profile alone.
+  if (width == 1280 && height == 720)
+    sps_patch_config.level_idc = 32; // Max 5 buffered frames at 1280x720x60
+  else if (width == 1920 && height == 1080)
+    sps_patch_config.level_idc = 42; // Max 4 buffered frames at 1920x1080x60
+  sps_patch_config.num_ref_frames = 1;
+  sps_patch_config.flags = H264_SPS_PATCH_FLAG_ADD_OR_PATCH_BITSTREAM_RESTRICTIONS |
+                           H264_SPS_PATCH_FLAG_LEGACY_BITSTREAM_RESTRICTIONS;
 
   OMX_VIDEO_PARAM_PORTFORMATTYPE format;
 
@@ -237,23 +249,28 @@ static int decoder_renderer_submit_decode_unit(PDECODE_UNIT decodeUnit) {
       }
     }
 
+    uint8_t* patched_sps = NULL;
+    const uint8_t* src_data = (const uint8_t*)entry->data;
+    size_t src_len = (size_t)entry->length;
+
     if (entry->bufferType == BUFFER_TYPE_SPS) {
-      if (!gs_sps_fix(entry, GS_SPS_BITSTREAM_FIXUP, buf->pBuffer, buf->nAllocLen, &buf->nFilledLen)) {
-        fprintf(stderr, "Video decoder buffer too small\n");
-        buf->nFilledLen = 0;
-        OMX_EmptyThisBuffer(ILC_GET_HANDLE(video_decode), buf);
-        return DR_NEED_IDR;
+      size_t patched_len = 0;
+      if (h264_sps_patch(src_data, src_len, &sps_patch_config, &patched_sps, &patched_len) == H264_SPS_PATCH_OK) {
+        src_data = patched_sps;
+        src_len = patched_len;
       }
-    } else {
-      if (entry->length < 0 || (uint32_t)entry->length > buf->nAllocLen || buf->nFilledLen > buf->nAllocLen - (uint32_t)entry->length) {
-        fprintf(stderr, "Video decoder buffer too small\n");
-        buf->nFilledLen = 0;
-        OMX_EmptyThisBuffer(ILC_GET_HANDLE(video_decode), buf);
-        return DR_NEED_IDR;
-      }
-      memcpy(buf->pBuffer + buf->nFilledLen, entry->data, entry->length);
-      buf->nFilledLen += entry->length;
     }
+
+    if (src_len > buf->nAllocLen - buf->nFilledLen) {
+      h264_sps_patch_free(patched_sps);
+      fprintf(stderr, "Video decoder buffer too small\n");
+      buf->nFilledLen = 0;
+      OMX_EmptyThisBuffer(ILC_GET_HANDLE(video_decode), buf);
+      return DR_NEED_IDR;
+    }
+    memcpy(buf->pBuffer + buf->nFilledLen, src_data, src_len);
+    buf->nFilledLen += (uint32_t)src_len;
+    h264_sps_patch_free(patched_sps);
 
     if (entry->bufferType != BUFFER_TYPE_PICDATA || entry->next == NULL || entry->next->bufferType != BUFFER_TYPE_PICDATA) {
       if(port_settings_changed == 0 && ((buf->nFilledLen > 0 && ilclient_remove_event(video_decode, OMX_EventPortSettingsChanged, 131, 0, 0, 1) == 0) || (buf->nFilledLen == 0 && ilclient_wait_for_event(video_decode, OMX_EventPortSettingsChanged, 131, 0, 0, 1, ILCLIENT_EVENT_ERROR | ILCLIENT_PARAMETER_CHANGED, 10000) == 0))) {

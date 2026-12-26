@@ -31,6 +31,8 @@
 #include <openssl/x509.h>
 
 #define HTTP_MAX_RESPONSE_SIZE (16 * 1024 * 1024)
+#define HTTP_CONNECT_TIMEOUT_MS 5000L
+#define HTTP_DEFAULT_TIMEOUT_MS 30000U
 
 static CURL *curl;
 
@@ -152,6 +154,7 @@ int http_init(const char* keyDirectory, int logLevel) {
   curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 0L);
   curl_easy_setopt(curl, CURLOPT_MAXREDIRS, 0L);
   curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+  curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, HTTP_CONNECT_TIMEOUT_MS);
   curl_easy_setopt(curl, CURLOPT_SSL_SESSIONID_CACHE, 0L);
 
   return GS_OK;
@@ -310,7 +313,7 @@ cleanup:
 }
 
 int http_request(char* url, PHTTP_DATA data) {
-  return http_request_ex(url, NULL, 0, NULL, 0, NULL, data);
+  return http_request_ex(url, NULL, 0, NULL, HTTP_DEFAULT_TIMEOUT_MS, NULL, data);
 }
 
 void http_cleanup() {

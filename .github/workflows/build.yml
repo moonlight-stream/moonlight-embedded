@@ -49,6 +49,10 @@ jobs:
           repository: cgutman/moonlight-embedded-packaging
           ref: master
 
+      - name: Setup Emulation
+        if: matrix.target == 'rpi'
+        run: docker run --privileged --rm tonistiigi/binfmt --install all
+
       - name: Build Package
         env:
           REPO_NAME: ${{ github.event.pull_request.head.repo.clone_url || github.event.repository.clone_url }}

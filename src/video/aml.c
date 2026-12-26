@@ -185,7 +185,7 @@ int aml_submit_decode_unit(PDECODE_UNIT decodeUnit) {
     entry = entry->next;
   } while (entry != NULL);
 
-  codec_checkin_pts(&codecParam, decodeUnit->presentationTimeMs);
+  codec_checkin_pts(&codecParam, decodeUnit->presentationTimeUs / 1000);
   while (length > 0) {
     api = codec_write(&codecParam, pkt_buf+written, length);
     if (api < 0) {

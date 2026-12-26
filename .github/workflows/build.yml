@@ -58,3 +58,149 @@ jobs:
             out_${{ matrix.target }}-${{ matrix.distro }}/*.deb
             out_${{ matrix.target }}-${{ matrix.distro }}/*.ddeb
           if-no-files-found: error
+
+  build-ffmpeg:
+    name: Build (FFmpeg / SDL / X11 / VAAPI / VDPAU)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config build-essential perl \
+            uuid-dev libopus-dev libexpat1-dev libasound2-dev libpulse-dev \
+            libudev-dev libavahi-client-dev libssl-dev libcurl4-openssl-dev \
+            libevdev-dev libcec-dev libp8-platform-dev \
+            libavcodec-dev libavutil-dev libsdl2-dev libx11-dev \
+            libegl-dev libgles-dev libva-dev libvdpau-dev
+
+      - name: Build
+        run: |
+          cmake -B build
+          grep -q 'SDL' build/configuration.h
+          grep -q 'X11' build/configuration.h
+          grep -q 'VDPAU' build/configuration.h
+          grep -q 'VAAPI' build/configuration.h
+          cmake --build build -j"$(nproc)"
+
+  build-aml:
+    name: Build (Amlogic)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config build-essential perl curl ca-certificates xz-utils \
+            uuid-dev libopus-dev libexpat1-dev libasound2-dev \
+            libudev-dev libavahi-client-dev libssl-dev libcurl4-openssl-dev \
+            libevdev-dev
+
+      - name: Install libamcodec
+        run: |
+          curl -fsSL https://sources.coreelec.org/libamcodec-aarch64-3bf31e619d05ff7cd15d33b7828c9cd320c712c9.tar.xz -o /tmp/libamcodec.tar.xz
+          echo "e527bfba5f58edc622509a2da70e4c6a73baea9ed332561a37968d8b631295cb  /tmp/libamcodec.tar.xz" | sha256sum -c -
+          sudo tar -xJf /tmp/libamcodec.tar.xz --strip-components=2 -C /usr/local
+          sudo ldconfig
+
+      - name: Build
+        run: |
+          cmake -B build -DENABLE_SDL=OFF -DENABLE_FFMPEG=OFF -DENABLE_X11=OFF
+          grep -q 'AML' build/configuration.h
+          cmake --build build -j"$(nproc)"
+          test -f build/libmoonlight-aml.so
+
+  build-rk:
+    name: Build (Rockchip)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Install Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake pkg-config build-essential perl git ca-certificates \
+            uuid-dev libopus-dev libexpat1-dev libasound2-dev \
+            libudev-dev libavahi-client-dev libssl-dev libcurl4-openssl-dev \
+            libevdev-dev libdrm-dev
+
+      - name: Build and Install Rockchip MPP
+        run: |
+          git clone --depth 1 --branch 1.1.0 https://github.com/rockchip-linux/mpp.git /tmp/mpp
+          cmake -S /tmp/mpp -B /tmp/mpp/build -DCMAKE_BUILD_TYPE=Release -DBUILD_TEST=OFF
+          cmake --build /tmp/mpp/build --target rockchip_mpp -j"$(nproc)"
+          sudo install -d /usr/local/include/rockchip /usr/local/lib
+          sudo cp -a /tmp/mpp/inc/* /usr/local/include/rockchip/
+          sudo cp -a /tmp/mpp/build/mpp/librockchip_mpp.so* /usr/local/lib/
+          sudo ldconfig
+
+      - name: Build
+        run: |
+          cmake -B build -DENABLE_SDL=OFF -DENABLE_FFMPEG=OFF -DENABLE_X11=OFF
+          grep -q 'ROCKCHIP' build/configuration.h
+          cmake --build build -j"$(nproc)"
+          test -f build/libmoonlight-rk.so
+
+  build-imx:
+    name: Build (Freescale i.MX)
+    runs-on: ubuntu-24.04-arm
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Emulation
+        run: docker run --privileged --rm tonistiigi/binfmt --install all
+
+      - name: Build in arm32v7 container
+        run: |
+          docker run --rm -v "$PWD:/src:ro" -w /src arm32v7/debian:bookworm bash -c '
+            set -euxo pipefail
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              cmake pkg-config build-essential perl curl ca-certificates bzip2 xz-utils \
+              uuid-dev libopus-dev libexpat1-dev libasound2-dev \
+              libudev-dev libavahi-client-dev libssl-dev libcurl4-openssl-dev \
+              libevdev-dev libv4l-dev
+
+            mkdir -p /usr/local/include/linux
+            curl -fsSL https://raw.githubusercontent.com/nxp-imx/linux-imx/50912be386017c8d2ca7f0c9c0a32fa7ac84a283/include/uapi/linux/mxc_v4l2.h -o /usr/local/include/linux/mxc_v4l2.h
+            curl -fsSL https://raw.githubusercontent.com/nxp-imx/linux-imx/50912be386017c8d2ca7f0c9c0a32fa7ac84a283/include/uapi/linux/mxcfb.h -o /usr/local/include/linux/mxcfb.h
+
+            mkdir -p /tmp/imx-vpu
+            cd /tmp/imx-vpu
+            curl -fsSL https://www.nxp.com/lgfiles/NMG/MAD/YOCTO/imx-vpu-5.4.39.3.bin -o imx-vpu-5.4.39.3.bin
+            echo "87cb799a57df654db29403cb74a75ca5185a1517022d3a4a16b8d69056c36127  imx-vpu-5.4.39.3.bin" | sha256sum -c -
+            sh imx-vpu-5.4.39.3.bin --force --auto-accept
+            cd imx-vpu-5.4.39.3
+            make PLATFORM=IMX6Q all
+            mkdir -p /tmp/fsl-install/usr/include /tmp/fsl-install/usr/lib /opt/fsl/include /opt/fsl/lib
+            make PLATFORM=IMX6Q DEST_DIR=/tmp/fsl-install install
+            cp -a /tmp/fsl-install/usr/include/* /opt/fsl/include/
+            cp -a /tmp/fsl-install/usr/lib/* /opt/fsl/lib/
+
+            cmake -S /src -B /tmp/build -DENABLE_SDL=OFF -DENABLE_FFMPEG=OFF -DENABLE_X11=OFF
+            grep -q "IMX" /tmp/build/configuration.h
+            cmake --build /tmp/build -j"$(nproc)"
+            test -f /tmp/build/libmoonlight-imx.so
+          '

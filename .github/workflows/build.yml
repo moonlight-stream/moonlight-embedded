@@ -12,23 +12,28 @@ on:
 
 jobs:
   build:
+    name: Build (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04-arm
+          - name: Pi OS 32-bit Bookworm
+            os: ubuntu-24.04-arm
             distro: bookworm
             target: rpi
 
-          - os: ubuntu-24.04-arm
+          - name: Pi OS 32-bit Trixie
+            os: ubuntu-24.04-arm
             distro: trixie
             target: rpi
 
-          - os: ubuntu-24.04-arm
+          - name: Pi OS 64-bit Bookworm
+            os: ubuntu-24.04-arm
             distro: bookworm
             target: rpi64
 
-          - os: ubuntu-24.04-arm
+          - name: Pi OS 64-bit Trixie
+            os: ubuntu-24.04-arm
             distro: trixie
             target: rpi64
 
